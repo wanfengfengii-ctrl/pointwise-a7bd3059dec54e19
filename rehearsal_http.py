@@ -173,7 +173,8 @@ class ServiceProcess:
 
 
 def serve(args):
-    with create_server(args.db, port=args.port) as server:
+    with create_server(args.db, port=args.port, desk_url=args.desk,
+                       read_policy=args.read_policy) as server:
         class Handler(server.RequestHandlerClass):
             def do_GET(self):
                 if self.path == "/health":
@@ -251,6 +252,8 @@ def main():
     launch.add_argument("--host", choices=["127.0.0.1"], default="127.0.0.1")
     launch.add_argument("--port", type=int, default=8765)
     launch.add_argument("--db", required=True)
+    launch.add_argument("--desk", default=None)
+    launch.add_argument("--read-policy", default="on_open", choices=["on_issue", "on_open"])
     commands.add_parser("fixture-check")
     args = parser.parse_args()
     if args.command == "serve":

@@ -16,6 +16,8 @@ from edition.revisions import ensure_revision_schema, get_current_revision, get_
 from pages.issue import ensure_page_schema, issue_page
 from pages.lookup import get_issued_page
 from pages.rounds import ensure_round_schema
+from reading.common import Accepted, Peer, parse_policy
+from reading.publisher import adjudicate_publish, ensure_read_run_schema, get_run, prepare_run, sync_run
 from records.close import close_round
 from records.retrieve import retrieve_book
 from records.snapshot import ensure_book_schema
@@ -33,10 +35,11 @@ def initialize_database(path):
         ensure_page_schema(db)
         ensure_receipt_schema(db)
         ensure_book_schema(db)
+        ensure_read_run_schema(db)
         initialize_roles(db)
 
 
-def _post(db, path, request):
+def _post(db, peer, policy, path, request):
     match path:
         case '/import':
             return import_script(db, request)
@@ -48,6 +51,7 @@ def _post(db, path, request):
                 if actions:
                     raise Problem(400, 'invalid_edit', 'the first publication uses the imported script')
                 return publish_initial_revision(db, script)
+            adjudicate_publish(db, peer, policy, script, request['base'], actions)
             return publish_revision(db, script, positive_integer(request['base']), actions)
         case '/issue':
             fields(request, ('round', 'script', 'revision', 'scene'))
@@ -60,6 +64,13 @@ def _post(db, path, request):
         case '/close':
             fields(request, ('round',))
             return close_round(db, identifier(request['round']))
+        case '/read-runs':
+            fields(request, ('run', 'page', 'positions'))
+            return prepare_run(db, peer, policy, identifier(request['run']),
+                               positive_integer(request['page']), request['positions'])
+        case '/read-sync':
+            fields(request, ('run',))
+            return sync_run(db, peer, policy, identifier(request['run']))
         case _:
             raise Problem(404, 'unknown_route', 'route was not found')
 
@@ -70,7 +81,7 @@ def _url_number(value):
     return positive_integer(int(value))
 
 
-def _get(db, path):
+def _get(db, policy, path):
     parts = [unquote(part, errors='strict') for part in path.removeprefix('/').split('/')]
     match parts:
         case ['revisions', script, 'current']:
@@ -88,6 +99,8 @@ def _get(db, path):
             return get_round_coverage(db, identifier(round_id)).document()
         case ['books', book]:
             return retrieve_book(db, _url_number(book))
+        case ['read-runs', run_id]:
+            return get_run(db, policy, identifier(run_id))
         case _:
             raise Problem(404, 'unknown_route', 'route was not found')
 
@@ -135,7 +148,12 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 raise ValueError('this API accepts parameters in paths and JSON bodies')
             path = address.path
             with closing(connect_database(self.server.database)) as db:
-                document = _post(db, path, self._body()) if post else _get(db, path)
+                if post:
+                    document = _post(db, self.server.peer, self.server.read_policy, path, self._body())
+                else:
+                    document = _get(db, self.server.read_policy, path)
+        except Accepted as accepted:
+            self._respond(202, accepted.document)
         except Problem as error:
             self._respond(error.status, {'error': error.code, 'message': str(error)})
         except (ValueError, RecursionError) as error:
@@ -152,10 +170,12 @@ class _RequestHandler(BaseHTTPRequestHandler):
         self._dispatch(post=False)
 
 
-def create_server(path, *, port=8765):
+def create_server(path, *, port=8765, desk_url=None, read_policy='on_open'):
     initialize_database(path)
     server = ThreadingHTTPServer(('127.0.0.1', port), _RequestHandler)
     server.database = path
+    server.peer = Peer(desk_url)
+    server.read_policy = parse_policy(read_policy)
     return server
 
 
@@ -163,8 +183,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Run the Qinghuai rehearsal HTTP service')
     parser.add_argument('--db', required=True)
     parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--desk', default=None,
+                        help='reading desk base URL, e.g. http://127.0.0.1:8766')
+    parser.add_argument('--read-policy', default='on_open', choices=('on_issue', 'on_open'))
     args = parser.parse_args(argv)
-    with create_server(args.db, port=args.port) as server:
+    with create_server(args.db, port=args.port, desk_url=args.desk,
+                       read_policy=args.read_policy) as server:
         print(f'http://127.0.0.1:{server.server_port}', flush=True)
         try:
             server.serve_forever()
